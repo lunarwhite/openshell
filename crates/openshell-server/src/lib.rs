@@ -918,9 +918,10 @@ pub(crate) async fn run_server(
         };
         policy.validate().map_err(Error::config)?;
 
-        let cache = auth::oidc::JwksCache::new(oidc)
-            .await
-            .map_err(|e| Error::config(format!("OIDC initialization failed: {e}")))?;
+        let Some(cache) = connect_oidc(oidc, &mut health_listener, shutdown.as_mut()).await? else {
+            info!("Shutdown signal received while waiting for the OIDC issuer; stopping gateway");
+            return Ok(());
+        };
         info!("OIDC JWT validation enabled (issuer: {})", oidc.issuer);
         Some(Arc::new(cache))
     } else {
@@ -1659,10 +1660,12 @@ fn spawn_gateway_connection(
     }
 }
 
-/// First delay between attempts to reach an unreachable database at startup.
+/// First delay between attempts to reach an unreachable database or OIDC
+/// issuer at startup.
 const DATABASE_CONNECT_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 
-/// Longest delay between attempts to reach an unreachable database at startup.
+/// Longest delay between attempts to reach an unreachable database or OIDC
+/// issuer at startup.
 const DATABASE_CONNECT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 
 /// Connect to the database, retrying while it is unreachable.
@@ -1706,6 +1709,55 @@ async fn connect_store(
             error = %error,
             retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             "database unreachable; retrying"
+        );
+        tokio::select! {
+            () = &mut shutdown => return Ok(None),
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(DATABASE_CONNECT_RETRY_MAX_DELAY);
+    }
+}
+
+/// Load the OIDC issuer's signing keys, retrying while the issuer is
+/// unreachable.
+///
+/// Waits as [`connect_store`] does: the first failed attempt binds the health
+/// endpoint and starts listening for `shutdown`. Returns `None` if `shutdown`
+/// completes first.
+async fn connect_oidc(
+    oidc: &openshell_core::OidcConfig,
+    health_listener: &mut HealthListener,
+    mut shutdown: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> Result<Option<auth::oidc::JwksCache>> {
+    let mut delay = DATABASE_CONNECT_RETRY_INITIAL_DELAY;
+    let mut waiting = false;
+    loop {
+        let attempt = auth::oidc::JwksCache::new(oidc);
+        let result = if waiting {
+            tokio::select! {
+                () = &mut shutdown => return Ok(None),
+                result = attempt => result,
+            }
+        } else {
+            attempt.await
+        };
+        let error = match result {
+            Ok(cache) => return Ok(Some(cache)),
+            Err(error) if error.is_unavailable() => error,
+            Err(error) => {
+                return Err(Error::config(format!(
+                    "OIDC initialization failed: {error}"
+                )));
+            }
+        };
+        if !waiting {
+            health_listener.bind().await?;
+            waiting = true;
+        }
+        warn!(
+            error = %error,
+            retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            "OIDC issuer unreachable; retrying"
         );
         tokio::select! {
             () = &mut shutdown => return Ok(None),
@@ -4672,6 +4724,123 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(http_status(health_address, "/healthz").await, None);
+    }
+
+    fn oidc_config(issuer: String) -> openshell_core::OidcConfig {
+        openshell_core::OidcConfig {
+            issuer,
+            ca_bundle: None,
+            dangerously_allow_insecure_http: true,
+            jwks_allowed_origins: Vec::new(),
+            audience: "test-audience".to_string(),
+            jwks_ttl_secs: 3600,
+            roles_claim: "roles".to_string(),
+            admin_role: "admin".to_string(),
+            user_role: "user".to_string(),
+            scopes_claim: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_oidc_serves_probes_while_the_issuer_is_unreachable() {
+        let issuer_address = reserved_loopback_address().await;
+        let health_address = reserved_loopback_address().await;
+        let mut health = super::HealthListener::new(Some(health_address));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = async {
+            let _ = stopped.await;
+        };
+        tokio::pin!(shutdown);
+        let config = oidc_config(format!("http://{issuer_address}/issuer"));
+
+        let probe = async {
+            wait_for_http_status(health_address, "/healthz", 200).await;
+            assert_eq!(http_status(health_address, "/readyz").await, Some(503));
+            stop.send(()).expect("connect_oidc is still waiting");
+        };
+        let (result, ()) = tokio::join!(
+            super::connect_oidc(&config, &mut health, shutdown.as_mut()),
+            probe
+        );
+
+        assert!(
+            result.expect("shutdown is not an error").is_none(),
+            "shutdown ends the wait without a key cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_oidc_returns_a_configuration_error_without_retrying() {
+        let health_address = reserved_loopback_address().await;
+        let mut health = super::HealthListener::new(Some(health_address));
+        let shutdown = std::future::pending::<()>();
+        tokio::pin!(shutdown);
+        let mut config = oidc_config("http://192.0.2.1/issuer".to_string());
+        config.dangerously_allow_insecure_http = false;
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::connect_oidc(&config, &mut health, shutdown.as_mut()),
+        )
+        .await
+        .expect("a configuration error is not retried");
+
+        let error = result.expect_err("a cleartext issuer is rejected");
+        assert!(error.to_string().contains("must use HTTPS"), "{error}");
+        assert_eq!(http_status(health_address, "/healthz").await, None);
+    }
+
+    #[tokio::test]
+    async fn connect_oidc_retries_until_the_issuer_answers() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let issuer = format!("{}/issuer", server.uri());
+        let health_address = reserved_loopback_address().await;
+        let mut health = super::HealthListener::new(Some(health_address));
+        let shutdown = std::future::pending::<()>();
+        tokio::pin!(shutdown);
+        let config = oidc_config(issuer.clone());
+
+        // The issuer starts answering only after the gateway reports that it
+        // is waiting.
+        let late_issuer = async {
+            wait_for_http_status(health_address, "/healthz", 200).await;
+            Mock::given(method("GET"))
+                .and(path("/issuer/.well-known/openid-configuration"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issuer": issuer,
+                    "jwks_uri": format!("{issuer}/jwks"),
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/issuer/jwks"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "keys": [] })),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                super::connect_oidc(&config, &mut health, shutdown.as_mut()),
+            ),
+            late_issuer
+        );
+
+        result
+            .expect("connect_oidc finishes once the issuer answers")
+            .expect("initialize")
+            .expect("no shutdown");
     }
 
     #[tokio::test]

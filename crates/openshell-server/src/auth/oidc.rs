@@ -99,6 +99,76 @@ impl std::fmt::Debug for JwksCache {
     }
 }
 
+/// Why OIDC initialization or a metadata request failed.
+#[derive(Debug)]
+pub struct OidcError {
+    message: String,
+    unavailable: bool,
+}
+
+impl OidcError {
+    /// Whether the issuer did not answer, so a later attempt can succeed. A
+    /// host name that does not resolve does not count.
+    pub const fn is_unavailable(&self) -> bool {
+        self.unavailable
+    }
+
+    /// A failed request, with the causes `reqwest` leaves out of its message.
+    fn request(context: &str, error: &reqwest::Error) -> Self {
+        let mut message = format!("{context}: {error}");
+        let mut unavailable = error.is_timeout();
+        let mut source = std::error::Error::source(error);
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            unavailable |= cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(is_unanswered_io_error);
+            source = cause.source();
+        }
+        Self {
+            message,
+            unavailable,
+        }
+    }
+}
+
+/// Whether an I/O error means the peer did not answer. A TLS connector wraps
+/// the handshake's I/O error in another, so nested errors count.
+fn is_unanswered_io_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+    ) || error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<std::io::Error>())
+        .is_some_and(is_unanswered_io_error)
+}
+
+impl std::fmt::Display for OidcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for OidcError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unavailable: false,
+        }
+    }
+}
+
 /// OIDC discovery document (subset of fields we need).
 #[derive(Deserialize)]
 struct OidcDiscovery {
@@ -218,18 +288,24 @@ async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
     url: &url::Url,
     description: &str,
     max_bytes: usize,
-) -> Result<T, String> {
-    let mut response = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|error| format!("{description} request failed: {error}"))?;
+) -> Result<T, OidcError> {
+    let mut response =
+        client.get(url.clone()).send().await.map_err(|error| {
+            OidcError::request(&format!("{description} request failed"), &error)
+        })?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "{description} request returned HTTP {}",
-            response.status()
-        ));
+    let status = response.status();
+    if !status.is_success() {
+        return Err(OidcError {
+            message: format!("{description} request returned HTTP {status}"),
+            // What a proxy answers for an issuer that is not serving yet.
+            unavailable: matches!(
+                status,
+                reqwest::StatusCode::BAD_GATEWAY
+                    | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    | reqwest::StatusCode::GATEWAY_TIMEOUT
+            ),
+        });
     }
     if !response
         .headers()
@@ -238,15 +314,14 @@ async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
     {
         return Err(format!(
             "{description} response must use an application/json or application/*+json content type"
-        ));
+        )
+        .into());
     }
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
     {
-        return Err(format!(
-            "{description} response exceeds the {max_bytes}-byte limit"
-        ));
+        return Err(format!("{description} response exceeds the {max_bytes}-byte limit").into());
     }
 
     let initial_capacity = response
@@ -255,25 +330,23 @@ async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
         .unwrap_or_default()
         .min(max_bytes);
     let mut body = Vec::with_capacity(initial_capacity);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("{description} response body failed: {error}"))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        OidcError::request(&format!("{description} response body failed"), &error)
+    })? {
         let next_length = body
             .len()
             .checked_add(chunk.len())
             .ok_or_else(|| format!("{description} response length overflow"))?;
         if next_length > max_bytes {
-            return Err(format!(
-                "{description} response exceeds the {max_bytes}-byte limit"
-            ));
+            return Err(
+                format!("{description} response exceeds the {max_bytes}-byte limit").into(),
+            );
         }
         body.extend_from_slice(&chunk);
     }
 
     serde_json::from_slice(&body)
-        .map_err(|error| format!("{description} response parse failed: {error}"))
+        .map_err(|error| format!("{description} response parse failed: {error}").into())
 }
 
 /// JWKS key set.
@@ -582,7 +655,7 @@ impl OidcClaims {
 impl JwksCache {
     /// Create a new JWKS cache, discovering the JWKS URI and fetching the
     /// initial key set.
-    pub async fn new(config: &OidcConfig) -> Result<Self, String> {
+    pub async fn new(config: &OidcConfig) -> Result<Self, OidcError> {
         openshell_crypto::tls::ensure_default_provider();
         let mut http_builder = Client::builder()
             // A configured issuer CA augments these roots; it must not replace
@@ -602,7 +675,8 @@ impl JwksCache {
                 return Err(format!(
                     "OIDC CA bundle '{}' contains no certificates",
                     ca_bundle.display()
-                ));
+                )
+                .into());
             }
             for certificate in certificates {
                 http_builder = http_builder.add_root_certificate(certificate);
@@ -615,12 +689,13 @@ impl JwksCache {
         Self::new_with_client(config, http).await
     }
 
-    async fn new_with_client(config: &OidcConfig, http: Client) -> Result<Self, String> {
+    async fn new_with_client(config: &OidcConfig, http: Client) -> Result<Self, OidcError> {
         if config.jwks_ttl_secs == 0 {
             return Err(
                 "jwks_ttl_secs must be greater than zero (0 would refresh on every request and \
                  collapse the stale-key grace period to zero)"
-                    .to_string(),
+                    .to_string()
+                    .into(),
             );
         }
 
@@ -630,7 +705,9 @@ impl JwksCache {
             config.dangerously_allow_insecure_http,
         )?;
         if issuer_url.query().is_some() || issuer_url.fragment().is_some() {
-            return Err("OIDC issuer must not include a query or fragment".to_string());
+            return Err("OIDC issuer must not include a query or fragment"
+                .to_string()
+                .into());
         }
         // Validate every configured exception at startup, even when the
         // discovery document ultimately uses the issuer origin.
@@ -663,7 +740,8 @@ impl JwksCache {
         if expected != actual {
             return Err(format!(
                 "OIDC discovery issuer mismatch: expected '{expected}', got '{actual}'"
-            ));
+            )
+            .into());
         }
 
         let jwks_uri = validate_jwks_url(&discovery.jwks_uri, &issuer_url, config)?;
@@ -701,7 +779,7 @@ impl JwksCache {
     }
 
     /// Fetch the JWKS and update the cached keys.
-    async fn refresh_keys(&self) -> Result<(), String> {
+    async fn refresh_keys(&self) -> Result<(), OidcError> {
         debug!(uri = %self.jwks_uri, "Refreshing JWKS keys");
 
         let jwks_uri = url::Url::parse(&self.jwks_uri)
@@ -789,7 +867,7 @@ impl JwksCache {
     /// Holds the refresh mutex so concurrent callers coalesce into a single
     /// HTTP fetch. The second caller will re-check the TTL after acquiring
     /// the lock and find it fresh.
-    async fn refresh_if_stale(&self) -> Result<(), String> {
+    async fn refresh_if_stale(&self) -> Result<(), OidcError> {
         let last = *self.last_refresh.read().await;
         if last.elapsed() <= self.ttl {
             return Ok(());
@@ -810,7 +888,7 @@ impl JwksCache {
     /// `kid` could force a fresh HTTP fetch on every single request. Only
     /// the first kid-miss refresh within `KID_MISS_REFRESH_COOLDOWN` does
     /// real work; the rest reuse its result.
-    async fn refresh_keys_coalesced(&self) -> Result<(), String> {
+    async fn refresh_keys_coalesced(&self) -> Result<(), OidcError> {
         let _guard = self.refresh_mutex.lock().await;
         let last = *self.last_kid_miss_refresh.read().await;
         if last.elapsed() < KID_MISS_REFRESH_COOLDOWN {
@@ -1027,7 +1105,7 @@ mod tests {
             .expect_err("cleartext issuers must fail before discovery");
 
         assert!(
-            error.contains("must use HTTPS"),
+            error.message.contains("must use HTTPS"),
             "unexpected error: {error}"
         );
     }
@@ -1043,7 +1121,7 @@ mod tests {
             .expect_err("an empty CA bundle must fail before discovery");
 
         assert!(
-            error.contains("contains no certificates"),
+            error.message.contains("contains no certificates"),
             "unexpected error: {error}"
         );
     }
@@ -1064,12 +1142,17 @@ mod tests {
             .expect_err("an oversized CA bundle must fail before discovery");
 
         assert!(
-            error.contains("OIDC CA bundle"),
+            error.message.contains("OIDC CA bundle"),
             "unexpected error: {error}"
         );
-        assert!(error.contains("exceeds"), "unexpected error: {error}");
         assert!(
-            error.contains(&OIDC_CA_BUNDLE_MAX_BYTES.to_string()),
+            error.message.contains("exceeds"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error
+                .message
+                .contains(&OIDC_CA_BUNDLE_MAX_BYTES.to_string()),
             "unexpected error: {error}"
         );
     }
@@ -1089,11 +1172,11 @@ mod tests {
             .expect_err("a FIFO CA bundle must fail before discovery");
 
         assert!(
-            error.contains("OIDC CA bundle"),
+            error.message.contains("OIDC CA bundle"),
             "unexpected error: {error}"
         );
         assert!(
-            error.contains("not a regular file"),
+            error.message.contains("not a regular file"),
             "unexpected error: {error}"
         );
         assert!(
@@ -1116,11 +1199,11 @@ mod tests {
             .expect_err("a device CA bundle must fail before discovery");
 
         assert!(
-            error.contains("OIDC CA bundle"),
+            error.message.contains("OIDC CA bundle"),
             "unexpected error: {error}"
         );
         assert!(
-            error.contains("not a regular file"),
+            error.message.contains("not a regular file"),
             "unexpected error: {error}"
         );
     }
@@ -1135,7 +1218,7 @@ mod tests {
             .expect_err("the escape hatch must remain limited to numeric loopback");
 
         assert!(
-            error.contains("only with a numeric loopback"),
+            error.message.contains("only with a numeric loopback"),
             "unexpected error: {error}"
         );
     }
@@ -1148,7 +1231,7 @@ mod tests {
         ] {
             let config = transport_test_config(issuer);
             let error = JwksCache::new(&config).await.unwrap_err();
-            assert!(error.contains("literal caret"), "{error}");
+            assert!(error.message.contains("literal caret"), "{error}");
         }
 
         let issuer = url::Url::parse("https://issuer.example/a%5Eb").unwrap();
@@ -1307,6 +1390,14 @@ mod tests {
             .await
             .expect_err("a client retaining only the retired CA must reject the IdP");
 
+        // An issuer certificate the gateway does not trust is a configuration
+        // error, not an issuer to wait for.
+        let error = JwksCache::new(&transport_test_config(issuer.clone()))
+            .await
+            .expect_err("an untrusted issuer certificate must fail initialization");
+        assert!(!error.is_unavailable(), "{error}");
+        assert!(error.message.contains("certificate"), "{error}");
+
         // Initialization succeeds after the client receives the rotated trust
         // anchor, and both discovery and JWKS stay on the authenticated channel.
         let mut ca_bundle = tempfile::NamedTempFile::new().unwrap();
@@ -1326,6 +1417,51 @@ mod tests {
             .await
             .expect("the key loaded over TLS should validate tokens");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oidc_initialization_reports_only_an_unanswering_issuer_as_unavailable() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let new_cache = |issuer: String| async move {
+            let mut config = transport_test_config(issuer);
+            config.dangerously_allow_insecure_http = true;
+            JwksCache::new(&config).await.unwrap_err()
+        };
+
+        let refusing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refusing_address = refusing.local_addr().unwrap();
+        drop(refusing);
+        let error = new_cache(format!("http://{refusing_address}/issuer")).await;
+        assert!(error.is_unavailable(), "{error}");
+        assert!(error.message.contains("refused"), "{error}");
+
+        // A peer that hangs up during the TLS handshake.
+        let closing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closing_address = closing.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = closing.accept().await {
+                drop(stream);
+            }
+        });
+        let error = JwksCache::new(&transport_test_config(format!(
+            "https://{closing_address}/issuer"
+        )))
+        .await
+        .unwrap_err();
+        assert!(error.is_unavailable(), "{error}");
+
+        for (status, unavailable) in [(503, true), (404, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/issuer/.well-known/openid-configuration"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let error = new_cache(format!("{}/issuer", server.uri())).await;
+            assert_eq!(error.is_unavailable(), unavailable, "{error}");
+        }
     }
 
     #[tokio::test]
@@ -1349,7 +1485,7 @@ mod tests {
             .expect_err("redirects must not move OIDC trust establishment");
 
         assert!(
-            error.contains("HTTP 302"),
+            error.message.contains("HTTP 302"),
             "unexpected redirect error: {error}"
         );
     }
@@ -1376,7 +1512,7 @@ mod tests {
             .expect_err("oversized metadata must be rejected before parsing");
 
         assert!(
-            error.contains("exceeds the 65536-byte limit"),
+            error.message.contains("exceeds the 65536-byte limit"),
             "unexpected size error: {error}"
         );
     }
@@ -1399,7 +1535,10 @@ mod tests {
             .await
             .expect_err("metadata with an unsafe media type must be rejected");
 
-        assert!(error.contains("content type"), "unexpected error: {error}");
+        assert!(
+            error.message.contains("content type"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -2311,7 +2450,7 @@ mod tests {
             config.jwks_ttl_secs = 0;
             let err = JwksCache::new(&config).await.unwrap_err();
             assert!(
-                err.contains("jwks_ttl_secs"),
+                err.message.contains("jwks_ttl_secs"),
                 "error should name the offending field: {err}"
             );
         }
