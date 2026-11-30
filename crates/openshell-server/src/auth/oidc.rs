@@ -26,8 +26,9 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedMutexGuard, RwLock};
 use tonic::Status;
+use tracing::Instrument as _;
 use tracing::{debug, error, info, warn};
 
 /// Path prefixes that bypass OIDC validation (gRPC reflection, health probes).
@@ -46,16 +47,21 @@ pub fn is_unauthenticated_method(path: &str) -> bool {
             .any(|prefix| path.starts_with(prefix))
 }
 
-/// How long previously-cached keys stay trusted after a refresh starts
-/// returning zero usable keys, expressed as a multiple of the configured
-/// TTL. Bounds exposure to keys the issuer may have deliberately revoked,
-/// while still tolerating a transient empty or bad JWKS response.
+/// How long previously-cached keys stay trusted after refreshes start
+/// failing or returning zero usable keys, expressed as a multiple of the
+/// configured TTL. Bounds exposure to keys the issuer may have deliberately
+/// revoked, while still tolerating a transient issuer outage or bad JWKS
+/// response.
 const STALE_KEY_GRACE_MULTIPLIER: u32 = 3;
 
 /// Minimum interval between kid-miss-triggered refreshes. Bounds how much
 /// a burst or steady stream of unknown-`kid` lookups can amplify requests
 /// against the issuer's JWKS endpoint.
 const KID_MISS_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Minimum interval between JWKS fetches after one fails, so an unreachable
+/// issuer costs one fetch per interval rather than one per request.
+const FAILED_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// OIDC metadata is small. These limits bound memory consumption before JSON
 /// deserialization while leaving ample room for large enterprise key sets.
@@ -71,21 +77,26 @@ const OIDC_CA_BUNDLE_MAX_BYTES: u64 = 1024 * 1024;
 /// A `refresh_mutex` ensures that only one refresh runs at a time,
 /// preventing a "thundering herd" when the TTL expires or a new `kid`
 /// is encountered under concurrent load.
+#[derive(Clone)]
 pub struct JwksCache {
     keys: Arc<RwLock<HashMap<String, (DecodingKey, Algorithm)>>>,
     jwks_uri: String,
     ttl: Duration,
     last_refresh: Arc<RwLock<Instant>>,
     /// Timestamp of the last refresh that yielded at least one usable key.
-    /// Bounds how long a fully-empty or fully-unusable JWKS response can
-    /// keep serving stale cached keys before they're evicted.
+    /// Bounds how long failed fetches or a fully-empty or fully-unusable
+    /// JWKS response can keep serving stale cached keys before they're
+    /// evicted.
     last_nonempty_refresh: Arc<RwLock<Instant>>,
     /// Timestamp of the last refresh triggered by an unknown `kid`, as
     /// opposed to the regular TTL cadence. See `KID_MISS_REFRESH_COOLDOWN`.
     last_kid_miss_refresh: Arc<RwLock<Instant>>,
+    /// Timestamp of the last failed JWKS fetch, cleared by a successful
+    /// one. See `FAILED_REFRESH_COOLDOWN`.
+    last_failed_refresh: Arc<RwLock<Option<Instant>>>,
     /// Serializes JWKS refresh operations so concurrent requests coalesce
     /// into a single HTTP fetch rather than stampeding the OIDC provider.
-    refresh_mutex: tokio::sync::Mutex<()>,
+    refresh_mutex: Arc<tokio::sync::Mutex<()>>,
     http: Client,
     config: OidcConfig,
 }
@@ -691,13 +702,30 @@ impl JwksCache {
                     .checked_sub(KID_MISS_REFRESH_COOLDOWN + Duration::from_secs(1))
                     .unwrap_or_else(Instant::now),
             )),
-            refresh_mutex: tokio::sync::Mutex::new(()),
+            last_failed_refresh: Arc::new(RwLock::new(None)),
+            refresh_mutex: Arc::new(tokio::sync::Mutex::new(())),
             http,
             config: config.clone(),
         };
 
         cache.refresh_keys().await?;
         Ok(cache)
+    }
+
+    /// Run `refresh_keys` in its own task holding `guard`, so a request that
+    /// is cancelled mid-fetch neither drops the fetch before its outcome is
+    /// recorded nor lets another fetch start alongside it.
+    async fn refresh_keys_detached(&self, guard: OwnedMutexGuard<()>) -> Result<(), String> {
+        let cache = self.clone();
+        tokio::spawn(
+            async move {
+                let _guard = guard;
+                cache.refresh_keys().await
+            }
+            .in_current_span(),
+        )
+        .await
+        .map_err(|error| format!("JWKS refresh task failed: {error}"))?
     }
 
     /// Fetch the JWKS and update the cached keys.
@@ -707,7 +735,29 @@ impl JwksCache {
         let jwks_uri = url::Url::parse(&self.jwks_uri)
             .map_err(|error| format!("cached JWKS URI became invalid: {error}"))?;
         let jwk_set: JwkSet =
-            fetch_bounded_json(&self.http, &jwks_uri, "JWKS", JWKS_MAX_BYTES).await?;
+            match fetch_bounded_json(&self.http, &jwks_uri, "JWKS", JWKS_MAX_BYTES).await {
+                Ok(jwk_set) => jwk_set,
+                Err(error) => {
+                    *self.last_failed_refresh.write().await = Some(Instant::now());
+                    // A failed fetch gets the same grace period as an empty
+                    // key set, measured from the last usable key set.
+                    let grace = self.ttl.saturating_mul(STALE_KEY_GRACE_MULTIPLIER);
+                    if !self.keys.read().await.is_empty()
+                        && self.last_nonempty_refresh.read().await.elapsed() > grace
+                    {
+                        error!(
+                            error = %error,
+                            grace_secs = grace.as_secs(),
+                            "JWKS refresh has failed past the grace period; evicting cached keys"
+                        );
+                        self.keys.write().await.clear();
+                    } else {
+                        warn!(error = %error, "JWKS refresh failed");
+                    }
+                    return Err(error);
+                }
+            };
+        *self.last_failed_refresh.write().await = None;
 
         let mut new_keys = HashMap::new();
         let mut poisoned_kids = HashSet::new();
@@ -784,23 +834,53 @@ impl JwksCache {
         Ok(())
     }
 
+    async fn in_failed_refresh_cooldown(&self) -> bool {
+        self.last_failed_refresh
+            .read()
+            .await
+            .is_some_and(|failed| failed.elapsed() < FAILED_REFRESH_COOLDOWN)
+    }
+
+    /// Acquire the refresh mutex, or return `None` when the issuer must not
+    /// be asked now.
+    ///
+    /// After a failed fetch, the issuer is not asked again within
+    /// `FAILED_REFRESH_COOLDOWN`, and callers do not queue behind a retry
+    /// that is already in flight, so an issuer that does not answer delays
+    /// at most the one request that retries it. Without a recorded failure,
+    /// callers wait for the mutex and coalesce into a single fetch.
+    async fn refresh_guard(&self) -> Option<OwnedMutexGuard<()>> {
+        let issuer_failing = self.last_failed_refresh.read().await.is_some();
+        let mutex = Arc::clone(&self.refresh_mutex);
+        let guard = if issuer_failing {
+            mutex.try_lock_owned().ok()?
+        } else {
+            mutex.lock_owned().await
+        };
+        // The fetch this caller waited behind may have failed.
+        if self.in_failed_refresh_cooldown().await {
+            return None;
+        }
+        Some(guard)
+    }
+
     /// Refresh keys if the TTL has elapsed.
     ///
-    /// Holds the refresh mutex so concurrent callers coalesce into a single
-    /// HTTP fetch. The second caller will re-check the TTL after acquiring
-    /// the lock and find it fresh.
-    async fn refresh_if_stale(&self) -> Result<(), String> {
-        let last = *self.last_refresh.read().await;
-        if last.elapsed() <= self.ttl {
-            return Ok(());
+    /// A failed refresh leaves the cached keys in place, subject to the
+    /// stale-key grace period, so callers continue with them.
+    async fn refresh_if_stale(&self) {
+        if self.last_refresh.read().await.elapsed() <= self.ttl {
+            return;
         }
-        let _guard = self.refresh_mutex.lock().await;
+        let Some(guard) = self.refresh_guard().await else {
+            return;
+        };
         // Re-check after acquiring the lock — another task may have refreshed.
-        let last = *self.last_refresh.read().await;
-        if last.elapsed() <= self.ttl {
-            return Ok(());
+        if self.last_refresh.read().await.elapsed() <= self.ttl {
+            return;
         }
-        self.refresh_keys().await
+        // `refresh_keys` logs the failure.
+        let _ = self.refresh_keys_detached(guard).await;
     }
 
     /// Refresh keys on a kid-miss lookup, coalescing concurrent callers and
@@ -809,15 +889,18 @@ impl JwksCache {
     /// Without a cooldown, a caller presenting an unknown or fast-rotating
     /// `kid` could force a fresh HTTP fetch on every single request. Only
     /// the first kid-miss refresh within `KID_MISS_REFRESH_COOLDOWN` does
-    /// real work; the rest reuse its result.
+    /// real work; the rest reuse its result. Returns an error when the
+    /// issuer is failing, including when `refresh_guard` declines to ask it.
     async fn refresh_keys_coalesced(&self) -> Result<(), String> {
-        let _guard = self.refresh_mutex.lock().await;
+        let Some(guard) = self.refresh_guard().await else {
+            return Err("JWKS refresh skipped after a recent failure".to_string());
+        };
         let last = *self.last_kid_miss_refresh.read().await;
         if last.elapsed() < KID_MISS_REFRESH_COOLDOWN {
             return Ok(());
         }
         *self.last_kid_miss_refresh.write().await = Instant::now();
-        self.refresh_keys().await
+        self.refresh_keys_detached(guard).await
     }
 
     /// Validate a JWT and return an `Identity`.
@@ -827,13 +910,7 @@ impl JwksCache {
     pub async fn validate_token(&self, token: &str) -> Result<Identity, AuthRejection> {
         crate::install_jsonwebtoken_crypto_provider();
 
-        self.refresh_if_stale().await.map_err(|e| {
-            warn!(error = %e, "JWKS refresh failed");
-            reject(
-                AuthFailureReason::IdentityProviderUnavailable,
-                Status::internal("OIDC key refresh failed"),
-            )
-        })?;
+        self.refresh_if_stale().await;
 
         // Decode the header to find the key ID.
         let header = decode_header(token).map_err(|e| {
@@ -857,10 +934,14 @@ impl JwksCache {
         if !keys_guard.contains_key(&kid) {
             drop(keys_guard);
             self.refresh_keys_coalesced().await.map_err(|e| {
-                warn!(error = %e, "JWKS refresh on kid miss failed");
+                debug!(error = %e, "JWKS refresh on kid miss failed");
                 reject(
                     AuthFailureReason::IdentityProviderUnavailable,
-                    Status::internal("OIDC key refresh failed"),
+                    openshell_core::rpc_error::unavailable(
+                        "IDENTITY_PROVIDER_UNAVAILABLE",
+                        "OIDC issuer is unavailable; retry the request",
+                        Duration::from_secs(1),
+                    ),
                 )
             })?;
             keys_guard = self.keys.read().await;
@@ -1842,7 +1923,25 @@ mod tests {
             rejection.reason,
             AuthFailureReason::IdentityProviderUnavailable
         );
-        assert_eq!(rejection.status.code(), tonic::Code::Internal);
+        assert_eq!(rejection.status.code(), tonic::Code::Unavailable);
+        let reason = openshell_core::rpc_error::decode_details(&rejection.status)
+            .and_then(|details| details.error_info().map(|info| info.reason.clone()));
+        assert_eq!(reason.as_deref(), Some("IDENTITY_PROVIDER_UNAVAILABLE"));
+
+        // Within the failure cooldown the issuer is not asked again.
+        let rejection = cache
+            .validate_token(&token)
+            .await
+            .expect_err("the issuer is still unreachable");
+        assert_eq!(rejection.status.code(), tonic::Code::Unavailable);
+        let jwks_hits = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/jwks")
+            .count();
+        assert_eq!(jwks_hits, 1);
     }
 
     mod jwks_validation {
@@ -2296,6 +2395,176 @@ mod tests {
                 .unwrap();
             let err = cache.validate_token(&token).await.unwrap_err();
             assert_eq!(err.status.code(), tonic::Code::Unauthenticated);
+        }
+
+        struct FailingIssuer {
+            cache: JwksCache,
+            server: MockServer,
+            jwk: serde_json::Value,
+            token: String,
+            unknown_kid_token: String,
+        }
+
+        /// A cache loaded with one key whose TTL has elapsed, served by an
+        /// issuer that now answers the JWKS endpoint with `503` after `delay`.
+        async fn failing_issuer(delay: Duration) -> FailingIssuer {
+            let good = rsa_test_key("good");
+            let server = MockServer::start().await;
+            let issuer = format!("{}/issuer", server.uri());
+            Mock::given(method("GET"))
+                .and(path("/issuer/.well-known/openid-configuration"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issuer": issuer,
+                    "jwks_uri": format!("{issuer}/jwks"),
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/issuer/jwks"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "keys": [good.jwk]
+                })))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/issuer/jwks"))
+                .respond_with(ResponseTemplate::new(503).set_delay(delay))
+                .mount(&server)
+                .await;
+
+            let mut config = test_oidc_config(&issuer);
+            // Keep the backdated timestamps below within the host's uptime.
+            config.jwks_ttl_secs = 60;
+            let cache = JwksCache::new(&config).await.unwrap();
+            *cache.last_refresh.write().await = Instant::now()
+                .checked_sub(cache.ttl + Duration::from_secs(1))
+                .unwrap();
+            let token = sign_token(&good, &issuer, &config.audience, "user-1");
+            let unknown_kid_token = sign_token(
+                &rsa_test_key("unknown"),
+                &issuer,
+                &config.audience,
+                "user-2",
+            );
+            FailingIssuer {
+                cache,
+                server,
+                jwk: good.jwk,
+                token,
+                unknown_kid_token,
+            }
+        }
+
+        async fn jwks_requests(server: &MockServer) -> usize {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == "/issuer/jwks")
+                .count()
+        }
+
+        #[tokio::test]
+        async fn failed_refresh_keeps_cached_keys_within_grace() {
+            let issuer = failing_issuer(Duration::ZERO).await;
+            assert!(issuer.cache.validate_token(&issuer.token).await.is_ok());
+            assert!(issuer.cache.validate_token(&issuer.token).await.is_ok());
+            // The initial load and one failed refresh; the second validation
+            // is within the failure cooldown.
+            assert_eq!(jwks_requests(&issuer.server).await, 2);
+        }
+
+        #[tokio::test]
+        async fn concurrent_requests_wait_for_one_failed_refresh() {
+            let issuer = failing_issuer(Duration::from_millis(300)).await;
+            let requests = (0..8).map(|_| issuer.cache.validate_token(&issuer.token));
+            let results = futures::future::join_all(requests).await;
+            assert!(results.iter().all(Result::is_ok));
+            // The initial load and the one failed refresh every request
+            // waited behind.
+            assert_eq!(jwks_requests(&issuer.server).await, 2);
+        }
+
+        #[tokio::test]
+        async fn cancelled_request_still_records_the_failed_refresh() {
+            let issuer = failing_issuer(Duration::from_millis(300)).await;
+            let cache = &issuer.cache;
+            let cancelled = tokio::time::timeout(
+                Duration::from_millis(50),
+                cache.validate_token(&issuer.token),
+            )
+            .await;
+            assert!(cancelled.is_err(), "the request should wait for the fetch");
+
+            // The fetch outlives the cancelled request, so the next one waits
+            // for its failure instead of fetching again.
+            assert!(cache.validate_token(&issuer.token).await.is_ok());
+            assert_eq!(jwks_requests(&issuer.server).await, 2);
+        }
+
+        #[tokio::test]
+        async fn requests_do_not_wait_for_a_retry_in_flight() {
+            let issuer = failing_issuer(Duration::ZERO).await;
+            let cache = &issuer.cache;
+            assert!(cache.validate_token(&issuer.token).await.is_ok());
+
+            // The cooldown has passed and another request is retrying.
+            *cache.last_failed_refresh.write().await = Some(
+                Instant::now()
+                    .checked_sub(FAILED_REFRESH_COOLDOWN + Duration::from_secs(1))
+                    .unwrap(),
+            );
+            let _retry_in_flight = cache.refresh_mutex.lock().await;
+
+            let wait = Duration::from_secs(1);
+            let accepted = tokio::time::timeout(wait, cache.validate_token(&issuer.token))
+                .await
+                .expect("a cached key must not wait for the retry");
+            assert!(accepted.is_ok());
+            let rejected =
+                tokio::time::timeout(wait, cache.validate_token(&issuer.unknown_kid_token))
+                    .await
+                    .expect("an unknown kid must not wait for the retry")
+                    .unwrap_err();
+            assert_eq!(rejected.status.code(), tonic::Code::Unavailable);
+            assert_eq!(jwks_requests(&issuer.server).await, 2);
+        }
+
+        #[tokio::test]
+        async fn cached_keys_evicted_after_grace_when_refresh_fails() {
+            let issuer = failing_issuer(Duration::ZERO).await;
+            let cache = &issuer.cache;
+            let grace = cache.ttl.saturating_mul(STALE_KEY_GRACE_MULTIPLIER);
+            *cache.last_nonempty_refresh.write().await = Instant::now()
+                .checked_sub(grace + Duration::from_secs(1))
+                .unwrap();
+
+            let err = cache.validate_token(&issuer.token).await.unwrap_err();
+            assert_eq!(err.reason, AuthFailureReason::IdentityProviderUnavailable);
+            assert_eq!(err.status.code(), tonic::Code::Unavailable);
+            assert!(cache.keys.read().await.is_empty());
+
+            // The issuer recovers; the next fetch after the cooldown reloads.
+            issuer.server.reset().await;
+            Mock::given(method("GET"))
+                .and(path("/issuer/jwks"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "keys": [issuer.jwk]
+                })))
+                .mount(&issuer.server)
+                .await;
+            *cache.last_failed_refresh.write().await = Some(
+                Instant::now()
+                    .checked_sub(FAILED_REFRESH_COOLDOWN + Duration::from_secs(1))
+                    .unwrap(),
+            );
+            assert!(cache.validate_token(&issuer.token).await.is_ok());
+            assert!(
+                cache.last_failed_refresh.read().await.is_none(),
+                "a successful fetch must clear the failure record"
+            );
         }
 
         #[tokio::test]
